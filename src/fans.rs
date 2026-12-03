@@ -2,10 +2,11 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::device::{self, FanCapability};
+use crate::models::{self, FanRpmFallback};
 use crate::sensors::hwmon_by_name;
 
 /// How long a failed backend discovery is trusted before re-probing.
@@ -16,16 +17,87 @@ fn reprobe_due(last_miss: Option<Instant>, now: Instant) -> bool {
     last_miss.is_none_or(|t| now.saturating_duration_since(t) >= REPROBE_INTERVAL)
 }
 
+type FanHwmon = (String, PathBuf);
+
+fn model_rpm_policy() -> Option<&'static FanRpmFallback> {
+    static POLICY: OnceLock<Option<&'static FanRpmFallback>> = OnceLock::new();
+    *POLICY.get_or_init(|| {
+        let read = |key| std::fs::read_to_string(format!("/sys/class/dmi/id/{key}")).ok();
+        if !read("sys_vendor")?.trim().eq_ignore_ascii_case("LENOVO") {
+            return None;
+        }
+        models::fan_rpm_fallback(&read("product_name")?, &read("bios_version")?)
+    })
+}
+
+const MAX_PLAUSIBLE_FAN_RPM: u32 = 20_000;
+
+fn ranked_model_tachometers(
+    policy: &FanRpmFallback,
+    find: impl Fn(&str) -> Vec<PathBuf>,
+) -> Option<FanHwmon> {
+    let mut best = None;
+    let mut best_score = (false, false, 0usize);
+    for backend in policy.backends {
+        for path in find(backend) {
+            let mut exposed = 0;
+            let mut valid = 0;
+            let mut spins = false;
+            for id in policy.fan_ids {
+                let input = path.join(format!("fan{id}_input"));
+                if input.is_file() {
+                    exposed += 1;
+                }
+                if let Some(rpm) = std::fs::read_to_string(input).ok()
+                    .and_then(|v| v.trim().parse::<u32>().ok())
+                    .filter(|&v| v <= MAX_PLAUSIBLE_FAN_RPM) {
+                    valid += 1;
+                    spins |= rpm > 0;
+                }
+            }
+            if exposed == 0 && valid == 0 {
+                continue;
+            }
+            // Prefer a complete reading and then evidence of rotation; equal
+            // confidence keeps catalog order. Do not lose true zero or disguise
+            // a missing fan as zero; the fault scanner still sees both states.
+            let score = (valid == policy.fan_ids.len(), spins, valid);
+            if best.is_none() || score > best_score {
+                best = Some(((*backend).to_owned(), path));
+                best_score = score;
+            }
+        }
+    }
+    best
+}
+
+fn model_fan_hwmon(policy: &FanRpmFallback) -> Option<Arc<FanHwmon>> {
+    type Cached = (Instant, Option<Arc<FanHwmon>>);
+    static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((at, candidate)) = cache.as_ref() {
+        if at.elapsed() < Duration::from_secs(10) && candidate.as_ref().is_none_or(|v| v.1.is_dir()) {
+            return candidate.clone();
+        }
+    }
+    let candidate = ranked_model_tachometers(policy, crate::sensors::find_hwmon).map(Arc::new);
+    *cache = Some((Instant::now(), candidate.clone()));
+    candidate
+}
+
 /// Resolve the fan sysfs backend once (stable for machine uptime) instead of
 /// re-scanning `/sys/class/hwmon` on every read/write — the UI polls RPM
 /// every 2 s per fan, and each old call locked the hwmon cache mutex and
 /// cloned a `Vec<PathBuf>`. A miss is cached too (re-probed every 60 s) so
 /// machines without any backend don't re-run discovery on every poll.
-fn fan_hwmon() -> Option<&'static (String, PathBuf)> {
-    static BACKEND: OnceLock<(String, PathBuf)> = OnceLock::new();
+fn fan_hwmon() -> Option<Arc<FanHwmon>> {
+    if let Some(policy) = model_rpm_policy() {
+        return model_fan_hwmon(policy);
+    }
+    static BACKEND: OnceLock<Arc<FanHwmon>> = OnceLock::new();
     static LAST_MISS: Mutex<Option<Instant>> = Mutex::new(None);
     if let Some(backend) = BACKEND.get() {
-        return Some(backend);
+        return Some(Arc::clone(backend));
     }
     let mut last_miss = LAST_MISS.lock().unwrap_or_else(|e| e.into_inner());
     if !reprobe_due(*last_miss, Instant::now()) {
@@ -33,8 +105,8 @@ fn fan_hwmon() -> Option<&'static (String, PathBuf)> {
     }
     match discover_fan_hwmon() {
         Some(discovered) => {
-            let _ = BACKEND.set(discovered);
-            BACKEND.get()
+            let _ = BACKEND.set(Arc::new(discovered));
+            BACKEND.get().cloned()
         }
         None => {
             *last_miss = Some(Instant::now());
@@ -242,9 +314,10 @@ impl FanRpmState {
 }
 
 pub fn rpm_status(fan: u8) -> (Option<u32>, FanRpmState) {
-    let Some((name, hw)) = fan_hwmon() else {
+    let Some(selected) = fan_hwmon() else {
         return (None, FanRpmState::BackendUnavailable);
     };
+    let (name, hw) = selected.as_ref();
     if name == "ec-fallback" {
         let Some(layout) = hw
             .file_name()
@@ -275,7 +348,8 @@ pub fn rpm_status(fan: u8) -> (Option<u32>, FanRpmState) {
     if !path.is_file() {
         return (None, FanRpmState::NotExposed);
     }
-    match read_fan_u32(fan, "read_rpm", &path) {
+    match read_fan_u32(fan, "read_rpm", &path)
+        .filter(|&rpm| model_rpm_policy().is_none() || rpm <= MAX_PLAUSIBLE_FAN_RPM) {
         Some(rpm) => (Some(rpm), FanRpmState::Readable),
         None => (None, FanRpmState::Unreadable),
     }
@@ -328,6 +402,29 @@ pub fn channels() -> Vec<FanCapability> {
     caps
 }
 
+/// Monitoring uses the catalog's expected fan IDs, but control keeps using
+/// its original capability probe and validation ranges.
+pub(crate) fn monitoring_channels() -> Vec<FanCapability> {
+    let mut caps = channels();
+    if let Some(policy) = model_rpm_policy() {
+        caps.retain(|c| policy.fan_ids.contains(&c.id));
+        for &id in policy.fan_ids {
+            if !caps.iter().any(|c| c.id == id) {
+                caps.push(FanCapability {
+                    id, title: format!("Fan {id}"), min_rpm: 0, max_rpm: 0, current_rpm: 0,
+                });
+            }
+        }
+        caps.sort_unstable_by_key(|c| c.id);
+    }
+    caps
+}
+
+pub(crate) fn rpm_matches_control_backend(rpm_backend: &str) -> bool {
+    model_rpm_policy().is_none()
+        || fan_control_hwmon().is_some_and(|(name, _)| name == rpm_backend)
+}
+
 pub fn backend_name() -> String {
     rpm_backend_name().unwrap_or_else(|| device::detect().capabilities.fan_backend)
 }
@@ -335,7 +432,7 @@ pub fn backend_name() -> String {
 /// Live RPM backend only (no capability-profile fallback). Safe to call from
 /// `device::probe_fans` — it never re-enters `device::detect`.
 pub fn rpm_backend_name() -> Option<String> {
-    fan_hwmon().map(|(name, _)| name.clone())
+    fan_hwmon().map(|selected| selected.0.clone())
 }
 
 /// True when shown RPM may come from an EC-fallback layout that has not been
@@ -351,7 +448,8 @@ pub fn rpm_estimated() -> bool {
 
 /// Active EC-fallback layout name ("loq-ec" …), `None` for any other backend.
 pub fn ec_layout_name() -> Option<String> {
-    let (name, hw) = fan_hwmon()?;
+    let selected = fan_hwmon()?;
+    let (name, hw) = selected.as_ref();
     if name != "ec-fallback" {
         return None;
     }
@@ -724,7 +822,7 @@ impl EcConstancy {
 pub fn observe_ec_sample(fan1: u32, fan2: u32, cpu_temp: f64) {
     static STATE: Mutex<EcConstancy> = Mutex::new(EcConstancy::new());
     if EC_LAYOUT_REJECTED.load(Ordering::Relaxed)
-        || !fan_hwmon().is_some_and(|(name, _)| name == "ec-fallback")
+        || !fan_hwmon().is_some_and(|selected| selected.0 == "ec-fallback")
     {
         return;
     }
@@ -1099,4 +1197,39 @@ mod tests {
         assert_eq!(c[2].1[0], 3600);
         assert!(ec_candidates_from(&buf[..16]).is_empty(), "short buffer");
     }
+}
+
+#[cfg(test)]
+#[test]
+fn lpcn_rpm_fallback_reads_fixture_backends_without_loading_a_module() {
+    let root = std::env::temp_dir().join(format!("legion-lpcn-rpm-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+    let root = Cleanup(root);
+    let policy = models::fan_rpm_fallback("82WS", "LPCN65WW").unwrap();
+    let write = |backend: &str, id, rpm: &str| {
+        let dir = root.0.join(backend);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(format!("fan{id}_input")), rpm).unwrap();
+    };
+    let choose = || ranked_model_tachometers(policy, |name| vec![root.0.join(name)]).map(|p| p.0);
+    assert_eq!(choose(), None);
+    write("yogafan", 1, "0");
+    write("yogafan", 2, "0");
+    assert_eq!(choose().as_deref(), Some("yogafan"), "only source: retain zero");
+    write("lenovo_wmi_other", 1, "65535");
+    write("lenovo_wmi_other", 2, "garbage");
+    assert_eq!(choose().as_deref(), Some("yogafan"), "unusable primary falls back");
+    write("legion_hwmon", 1, "2100");
+    assert_eq!(choose().as_deref(), Some("yogafan"), "require a complete alternate");
+    write("legion_hwmon", 2, "2000");
+    assert_eq!(choose().as_deref(), Some("legion_hwmon"));
+    write("lenovo_wmi_other", 1, "0");
+    write("lenovo_wmi_other", 2, "0");
+    assert_eq!(choose().as_deref(), Some("legion_hwmon"), "rotating source wins over zeros");
+    write("lenovo_wmi_other", 1, "2200");
+    assert_eq!(choose().as_deref(), Some("lenovo_wmi_other"), "healthy primary wins a tie");
 }

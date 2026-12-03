@@ -50,6 +50,40 @@ const FALLBACK_2FAN_83S0: &[(u8, u32, u32)] = &[(1, 2000, 5200), (2, 2000, 5200)
 // Only fan1_max (5100) is exposed live; 5500 for fan2/fan3 is unverified.
 const FALLBACK_3FAN_83F6: &[(u8, u32, u32)] = &[(1, 0, 5100), (2, 0, 5500), (3, 0, 5500)];
 
+/// Read-only tachometer routing. Match both the exact machine type and BIOS
+/// family: generic Legion detection is not enough to validate a tachometer.
+pub(crate) struct FanRpmFallback {
+    pub backends: &'static [&'static str],
+    pub fan_ids: &'static [u8],
+}
+
+const LPCN_FAN_RPM_FALLBACK: FanRpmFallback = FanRpmFallback {
+    backends: &["lenovo_wmi_other", "legion_hwmon", "yogafan"],
+    fan_ids: &[1, 2],
+};
+
+pub(crate) fn fan_rpm_fallback(machine_type: &str, bios: &str) -> Option<&'static FanRpmFallback> {
+    let mt = machine_type.trim();
+    let lpcn = bios.trim().get(..4).is_some_and(|p| p.eq_ignore_ascii_case("LPCN"));
+    // LenovoLegionLinux exposes the LPCN models through WMI3. Generic yogafan
+    // can expose both attributes while continuously reporting zero.
+    (lpcn && ["82WS", "82WM"].iter().any(|id| id.eq_ignore_ascii_case(mt)))
+        .then_some(&LPCN_FAN_RPM_FALLBACK)
+}
+
+#[cfg(test)]
+#[test]
+fn lpcn_tachometer_policy_is_scoped_to_the_two_verified_machine_types() {
+    for mt in ["82WS", "82wm"] {
+        let p = fan_rpm_fallback(mt, "LPCN65WW").unwrap();
+        assert_eq!(p.backends, ["lenovo_wmi_other", "legion_hwmon", "yogafan"]);
+        assert_eq!(p.fan_ids, [1, 2]);
+    }
+    for (mt, bios) in [("83JG", "R8CN"), ("82WS", "KWCN"), ("82WW", "LPCN"), ("", "LPCN")] {
+        assert!(fan_rpm_fallback(mt, bios).is_none());
+    }
+}
+
 /// Curated profiles — match by machine type first, then BIOS prefix.
 pub static MODEL_PROFILES: &[ModelProfile] = &[
     // ── Gen 10 Pro 7 (upstream WMI / forks) ─────────────────────────────

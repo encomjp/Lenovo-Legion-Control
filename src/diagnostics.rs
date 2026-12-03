@@ -773,7 +773,7 @@ pub fn collect() -> DiagnosticsReport {
 
     let mut fan_list = Vec::new();
     let rpm_estimated = fans::rpm_estimated();
-    for f in fans::channels() {
+    for f in fans::monitoring_channels() {
         let (rpm, state) = fans::rpm_status(f.id);
         fan_list.push(FanLive {
             id: f.id,

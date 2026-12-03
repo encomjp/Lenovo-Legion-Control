@@ -213,8 +213,8 @@ pub fn run_self_checks() -> Vec<SelfCheck> {
 
     // Fans. Profile-fallback / static placeholder channels are model-table
     // guesses, not enumerated hardware.
-    let channels = fans::channels();
-    let cap_backend = device::detect().capabilities.fan_backend;
+    let channels = fans::monitoring_channels();
+    let cap_backend = fans::backend_name();
     let placeholder = is_placeholder_fan_backend(&cap_backend);
     out.push(check(
         "fans_enumerated",
@@ -525,11 +525,13 @@ pub fn scan_faults() -> Vec<Fault> {
 
     // Use the same tachometer sample for both fault decisions. Unknown and
     // unverified EC estimates are not confirmation of a stopped fan.
-    let channels = fans::channels();
+    let channels = fans::monitoring_channels();
+    let rpm_backend = fans::backend_name();
     let readings: Vec<_> = channels.iter().map(|f| fans::rpm_status(f.id)).collect();
-    let placeholder = is_placeholder_fan_backend(&device::detect().capabilities.fan_backend);
+    let stable_backend = rpm_backend == fans::backend_name();
+    let placeholder = is_placeholder_fan_backend(&rpm_backend);
     let estimated = fans::rpm_estimated();
-    if !estimated && !placeholder {
+    if stable_backend && !estimated && !placeholder && fans::rpm_matches_control_backend(&rpm_backend) {
         for (f, &(rpm, state)) in channels.iter().zip(&readings) {
             let (Some(target), Some(rpm), fans::FanRpmState::Readable) =
                 (fans::read_target(f.id), rpm, state)
@@ -550,10 +552,15 @@ pub fn scan_faults() -> Vec<Fault> {
     let hottest = [s.cpu_temp, s.dgpu_temp].into_iter()
         .filter(|&t| valid_package_temp(t))
         .fold(f64::NEG_INFINITY, f64::max);
-    static FANS_OFF: Mutex<FanZeroWindow> = Mutex::new(FanZeroWindow { last: None, count: 0 });
-    let hit = confirmed_zero_airflow(hottest, placeholder, estimated, &readings);
+    static FANS_OFF: Mutex<Option<(String, FanZeroWindow)>> = Mutex::new(None);
+    let hit = stable_backend && confirmed_zero_airflow(hottest, placeholder, estimated, &readings);
     let streak = {
-        let mut window = FANS_OFF.lock().unwrap_or_else(|e| e.into_inner());
+        let mut active = FANS_OFF.lock().unwrap_or_else(|e| e.into_inner());
+        let (source, window) = active.get_or_insert_with(|| (rpm_backend.clone(), FanZeroWindow::default()));
+        if *source != rpm_backend {
+            source.clone_from(&rpm_backend);
+            *window = FanZeroWindow::default();
+        }
         let interval = u64::from(config::get().diagnostics.auto_interval_secs.clamp(15, 3600));
         window.observe(std::time::Instant::now(), hit, std::time::Duration::from_secs(interval * 2 + 15))
     };
@@ -563,7 +570,7 @@ pub fn scan_faults() -> Vec<Fault> {
             Severity::Warning,
             format!(
                 "package at {hottest:.0}°C; {} reports all fans at 0 rpm ({streak} spaced scans); verify airflow",
-                fans::backend_name()
+                rpm_backend
             ),
         ));
     } else if streak > 0 {
