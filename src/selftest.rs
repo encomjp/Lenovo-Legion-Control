@@ -102,18 +102,56 @@ fn confirmed_zero_airflow(
         && readings.iter().all(|r| *r == (Some(0), fans::FanRpmState::Readable))
 }
 
-/// Pure: consecutive-sample counter — `hit` extends the streak, a miss resets it.
-fn next_streak(prev: u32, hit: bool) -> u32 {
-    if hit {
-        prev.saturating_add(1)
-    } else {
-        0
+// Two nearly simultaneous diagnostics are not independent samples. Old
+// samples after a pause also cannot corroborate a new measurement.
+const FANS_OFF_MIN_SAMPLES: u32 = 2;
+const FAN_SAMPLE_SPACING: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Default)]
+struct FanZeroWindow {
+    last: Option<std::time::Instant>,
+    count: u32,
+}
+
+impl FanZeroWindow {
+    fn observe(&mut self, now: std::time::Instant, hit: bool, max_gap: std::time::Duration) -> u32 {
+        if !hit {
+            *self = Self::default();
+        } else if let Some(last) = self.last {
+            let elapsed = now.saturating_duration_since(last);
+            if elapsed > max_gap {
+                self.last = Some(now);
+                self.count = 1;
+            } else if elapsed >= FAN_SAMPLE_SPACING {
+                self.last = Some(now);
+                self.count = self.count.saturating_add(1);
+            }
+        } else {
+            self.last = Some(now);
+            self.count = 1;
+        }
+        self.count
     }
 }
 
-/// `fans_off_while_hot` needs this many consecutive fault scans: single
-/// transient zero reads at 90 °C on 83F5 idle fan-stop raised false faults.
-const FANS_OFF_MIN_SAMPLES: u32 = 2;
+fn classify_nvme(reading: sensors::NvmeReading) -> Option<Fault> {
+    let t = reading.temp;
+    let (warning, critical) = sensors::nvme_fault_thresholds(reading.max, reading.crit);
+    if t >= critical {
+        let source = if reading.crit.is_some_and(|v| (40.0..=125.0).contains(&v)) {
+            "drive critical"
+        } else {
+            "diagnostic fallback"
+        };
+        Some(fault("nvme_overheat", Severity::Critical,
+            format!("NVMe at {t:.2}°C (reached {source} threshold {critical:.2}°C)")))
+    } else if t >= warning {
+        Some(fault("nvme_hot", Severity::Warning,
+            format!("NVMe at {t:.2}°C (warning from {warning:.2}°C; critical from {critical:.2}°C)")))
+    } else {
+        None
+    }
+}
 
 fn valid_package_temp(v: f64) -> bool {
     v > 0.0 && v <= 125.0
@@ -509,46 +547,31 @@ pub fn scan_faults() -> Vec<Fault> {
         }
     }
 
-    let hottest = s.cpu_temp.max(s.dgpu_temp);
-    static FANS_OFF_STREAK: Mutex<u32> = Mutex::new(0);
+    let hottest = [s.cpu_temp, s.dgpu_temp].into_iter()
+        .filter(|&t| valid_package_temp(t))
+        .fold(f64::NEG_INFINITY, f64::max);
+    static FANS_OFF: Mutex<FanZeroWindow> = Mutex::new(FanZeroWindow { last: None, count: 0 });
     let hit = confirmed_zero_airflow(hottest, placeholder, estimated, &readings);
     let streak = {
-        let mut previous = FANS_OFF_STREAK.lock().unwrap_or_else(|e| e.into_inner());
-        *previous = next_streak(*previous, hit);
-        *previous
+        let mut window = FANS_OFF.lock().unwrap_or_else(|e| e.into_inner());
+        let interval = u64::from(config::get().diagnostics.auto_interval_secs.clamp(15, 3600));
+        window.observe(std::time::Instant::now(), hit, std::time::Duration::from_secs(interval * 2 + 15))
     };
     if streak >= FANS_OFF_MIN_SAMPLES {
         out.push(fault(
             "fans_off_while_hot",
             Severity::Warning,
             format!(
-                "package at {hottest:.0}°C with all fans reading 0 rpm ({streak} consecutive scans)"
+                "package at {hottest:.0}°C; {} reports all fans at 0 rpm ({streak} spaced scans); verify airflow",
+                fans::backend_name()
             ),
         ));
     } else if streak > 0 {
         log::debug!("fault scan: fans read 0 rpm at {hottest:.0}°C: sample {streak}/{FANS_OFF_MIN_SAMPLES}");
     }
 
-    // ── NVMe thermals ───────────────────────────────────────────────────
-    // Thresholds come from each drive's own tempN_max/tempN_crit (70/84 °C
-    // only when the drive reports none).
-    for r in sensors::nvme_readings() {
-        let t = r.temp;
-        let (warn, critical) = sensors::nvme_fault_thresholds(r.max, r.crit);
-        if t >= critical {
-            out.push(fault(
-                "nvme_overheat",
-                Severity::Critical,
-                format!("NVMe at {t:.0}°C: at its {critical:.0}°C limit"),
-            ));
-        } else if t >= warn {
-            out.push(fault(
-                "nvme_hot",
-                Severity::Warning,
-                format!("NVMe at {t:.0}°C (warns from {warn:.0}°C)"),
-            ));
-        }
-    }
+    // ── NVMe thermals ────────────────────────────────────────────────────
+    out.extend(sensors::nvme_readings().into_iter().filter_map(classify_nvme));
 
     // ── Battery degradation ─────────────────────────────────────────────
     if let Some(h) = battery::health_pct() {
@@ -1099,16 +1122,34 @@ mod tests {
     }
 
     #[test]
-    fn fans_off_needs_consecutive_samples() {
-        let mut s = next_streak(0, true);
-        assert!(
-            s < FANS_OFF_MIN_SAMPLES,
-            "one transient sample must not fire"
-        );
-        s = next_streak(s, false);
-        assert_eq!(s, 0, "a normal sample resets the streak");
-        s = next_streak(next_streak(s, true), true);
-        assert!(s >= FANS_OFF_MIN_SAMPLES);
-        assert_eq!(next_streak(u32::MAX, true), u32::MAX);
+    fn replay_yogafan_hot_zeros_still_warn_but_cold_missing_or_rotating_fans_reset() {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        let gap = Duration::from_secs(135);
+        let mut w = FanZeroWindow::default();
+        let zeros = [(Some(0), Readable), (Some(0), Readable)];
+        let valid = |temp, readings: &[_]| confirmed_zero_airflow(temp, false, false, readings);
+        let mut step = |seconds, hit| w.observe(now + Duration::from_secs(seconds), hit, gap);
+        // Distil the hot 0 RPM captures from Bazzite and openSUSE, without IDs.
+        assert_eq!(step(0, valid(96.0, &zeros)), 1);
+        assert_eq!(step(1, valid(96.0, &zeros)), 1, "same short-lived read");
+        assert_eq!(step(61, valid(101.375, &zeros)), 2, "fresh and still hot");
+        assert_eq!(step(122, valid(72.0, &zeros)), 0);
+        let unknown = [zeros[0], (None, BackendUnavailable)];
+        assert_eq!(step(183, valid(96.0, &unknown)), 0);
+        assert_eq!(step(244, valid(96.0, &zeros)), 1);
+        assert_eq!(step(1000, valid(96.0, &zeros)), 1, "stale history does not count");
+        assert_eq!(step(1061, valid(96.0, &[zeros[0], (Some(1800), Readable)])), 0);
+    }
+
+    #[test]
+    fn replay_loq_nvme_warning_and_actual_critical_threshold() {
+        let reading = |temp| sensors::NvmeReading { temp, max: Some(81.85), crit: Some(84.85) };
+        let observed = classify_nvme(reading(83.85)).unwrap();
+        assert_eq!((observed.id, observed.severity), ("nvme_hot", Severity::Warning));
+        assert!(observed.detail.contains("critical from 84.85"));
+        let over_limit = classify_nvme(reading(84.85)).unwrap();
+        assert_eq!((over_limit.id, over_limit.severity), ("nvme_overheat", Severity::Critical));
+        assert!(classify_nvme(reading(40.85)).is_none());
     }
 }
