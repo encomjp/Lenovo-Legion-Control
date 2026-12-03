@@ -512,23 +512,50 @@ fn migrate_root_config_once() {
 /// State dir for the system daemon, which systemd starts without $HOME.
 const SYSTEM_STATE_DIR: &str = "/var/lib";
 
+fn resolve_config_path(xdg: Option<&std::ffi::OsStr>, home: Option<&std::ffi::OsStr>) -> (PathBuf, bool) {
+    let (base, system) = match (xdg.filter(|s| !s.is_empty()), home.filter(|s| !s.is_empty())) {
+        (Some(xdg), _) => (PathBuf::from(xdg), false),
+        (None, Some(home)) => (PathBuf::from(home).join(".config"), false),
+        (None, None) => (PathBuf::from(SYSTEM_STATE_DIR), true),
+    };
+    (base.join("legion-control").join("settings.json"), system)
+}
+
+/// Resolve the same path for persistence and diagnostics, without migrating or writing.
+pub(crate) fn config_location() -> (PathBuf, bool) {
+    resolve_config_path(
+        std::env::var_os("XDG_CONFIG_HOME").as_deref(),
+        std::env::var_os("HOME").as_deref(),
+    )
+}
+
 fn config_path() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            let home = std::env::var_os("HOME").unwrap_or_default();
-            if home.is_empty() {
-                // No $HOME (systemd system service): "" + ".config" used to
-                // resolve to /.config at the filesystem root.
-                log::trace!("config::config_path: XDG_CONFIG_HOME/HOME unset, using {SYSTEM_STATE_DIR}");
-                migrate_root_config_once();
-                return PathBuf::from(SYSTEM_STATE_DIR);
-            }
-            PathBuf::from(home).join(".config")
-        });
-    let p = base.join("legion-control").join("settings.json");
+    let (p, system) = config_location();
+    if system {
+        migrate_root_config_once();
+    }
     log::trace!("config::config_path: resolved to {}", p.display());
     p
+}
+
+#[cfg(test)]
+#[test]
+fn config_resolution_matches_user_and_system_service() {
+    use std::ffi::OsStr;
+    let os = |s: &'static str| Some(OsStr::new(s));
+    assert_eq!(
+        resolve_config_path(os("/tmp/xdg"), os("/home/test")),
+        (PathBuf::from("/tmp/xdg/legion-control/settings.json"), false)
+    );
+    assert_eq!(
+        resolve_config_path(os(""), os("/home/test")),
+        (PathBuf::from("/home/test/.config/legion-control/settings.json"), false)
+    );
+    assert_eq!(
+        resolve_config_path(None, None),
+        (PathBuf::from("/var/lib/legion-control/settings.json"), true)
+    );
+    assert_eq!(resolve_config_path(os(""), os("")), resolve_config_path(None, None));
 }
 
 fn lock_path() -> PathBuf {

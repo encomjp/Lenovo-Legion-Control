@@ -17,7 +17,7 @@ use crate::{
     undervolt,
 };
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Mutex;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct SelfCheck {
@@ -64,18 +64,42 @@ fn is_placeholder_fan_backend(backend: &str) -> bool {
     backend.starts_with("profile-fallback") || backend == "none"
 }
 
-fn all_backend_unavailable(states: &[fans::FanRpmState]) -> bool {
-    !states.is_empty()
-        && states
-            .iter()
-            .all(|s| *s == fans::FanRpmState::BackendUnavailable)
+#[derive(Debug, PartialEq, Eq)]
+enum FanMonitor {
+    NotExposed,
+    BackendUnavailable,
+    ReadFailed,
+    Partial,
+    Readable,
 }
 
-/// Pure: `fan_rpms_readable` verdict. Fails on any unreadable attribute or
-/// when no channel has an RPM backend at all (82JY/82K2 on Fedora used to
-/// pass with "fan1 backend-unavailable, fan2 backend-unavailable").
-fn fan_rpms_ok(states: &[fans::FanRpmState]) -> bool {
-    !states.contains(&fans::FanRpmState::Unreadable) && !all_backend_unavailable(states)
+fn fan_monitor(states: &[fans::FanRpmState], placeholder: bool) -> FanMonitor {
+    use fans::FanRpmState::*;
+    if states.contains(&Unreadable) {
+        FanMonitor::ReadFailed
+    } else if states.is_empty() || placeholder || states.iter().all(|s| *s == NotExposed) {
+        FanMonitor::NotExposed
+    } else if !states.contains(&Readable) {
+        FanMonitor::BackendUnavailable
+    } else if states.iter().any(|s| *s != Readable) {
+        FanMonitor::Partial
+    } else {
+        FanMonitor::Readable
+    }
+}
+
+fn confirmed_zero_airflow(
+    hottest: f64,
+    placeholder: bool,
+    estimated: bool,
+    readings: &[(Option<u32>, fans::FanRpmState)],
+) -> bool {
+    hottest.is_finite()
+        && hottest >= 80.0
+        && !placeholder
+        && !estimated
+        && !readings.is_empty()
+        && readings.iter().all(|r| *r == (Some(0), fans::FanRpmState::Readable))
 }
 
 /// Pure: consecutive-sample counter — `hit` extends the streak, a miss resets it.
@@ -180,13 +204,21 @@ pub fn run_self_checks() -> Vec<SelfCheck> {
             }
         }
     }
-    let rpm_ok = fan_rpms_ok(&states);
-    if !rpm_ok && all_backend_unavailable(&states) {
-        detail_parts.push("no RPM backend".into());
-    } else if fans::rpm_estimated() && states.contains(&fans::FanRpmState::Readable) {
-        detail_parts.push("estimated (unverified EC layout)".into());
-    }
-    out.push(check("fan_rpms_readable", rpm_ok, detail_parts.join(", ")));
+    let monitor = fan_monitor(&states, placeholder);
+    let status = match monitor {
+        FanMonitor::NotExposed => "not exposed on this backend",
+        FanMonitor::BackendUnavailable => "no RPM backend available",
+        FanMonitor::ReadFailed => "RPM attribute present but unreadable",
+        FanMonitor::Partial => "partial RPM readings",
+        FanMonitor::Readable if fans::rpm_estimated() => "estimated (unverified EC layout)",
+        FanMonitor::Readable => "RPM readable",
+    };
+    detail_parts.insert(0, status.into());
+    out.push(check(
+        "fan_rpms_readable",
+        !matches!(monitor, FanMonitor::BackendUnavailable | FanMonitor::ReadFailed),
+        detail_parts.join(", "),
+    ));
 
     // Temperatures — source-agnostic: k10temp (AMD) or coretemp/x86_pkg_temp (Intel).
     let is_intel = device::detect().cpu_model.to_lowercase().contains("intel");
@@ -458,39 +490,38 @@ pub fn scan_faults() -> Vec<Fault> {
     let mut out = Vec::new();
     let s = sensors::read_all();
 
-    // ── Fans: mechanical failure under an active target ────────────────
-    for f in fans::channels() {
-        let (Some(target), Some(rpm)) = (fans::read_target(f.id), fans::read_rpm(f.id)) else {
-            continue;
-        };
-        if target >= f.min_rpm && rpm + 200 < f.min_rpm {
-            out.push(fault(
-                "fan_stalled_under_target",
-                Severity::Critical,
-                format!(
-                    "fan {} told to spin {} rpm but reads {} (min {})",
-                    f.id, target, rpm, f.min_rpm
-                ),
-            ));
+    // Use the same tachometer sample for both fault decisions. Unknown and
+    // unverified EC estimates are not confirmation of a stopped fan.
+    let channels = fans::channels();
+    let readings: Vec<_> = channels.iter().map(|f| fans::rpm_status(f.id)).collect();
+    let placeholder = is_placeholder_fan_backend(&device::detect().capabilities.fan_backend);
+    let estimated = fans::rpm_estimated();
+    if !estimated && !placeholder {
+        for (f, &(rpm, state)) in channels.iter().zip(&readings) {
+            let (Some(target), Some(rpm), fans::FanRpmState::Readable) =
+                (fans::read_target(f.id), rpm, state)
+            else {
+                continue;
+            };
+            if target > 0 && target >= f.min_rpm && rpm.saturating_add(200) < f.min_rpm {
+                out.push(fault(
+                    "fan_stalled_under_target",
+                    Severity::Critical,
+                    format!("fan {} told to spin {} rpm but reads {} (min {})",
+                        f.id, target, rpm, f.min_rpm),
+                ));
+            }
         }
     }
 
-    // ── Hot package with zero airflow ────────────────────────────────────
-    // Only fire when fan RPMs are actually READABLE and all read 0 — on
-    // machines where the tachometer is unavailable (IdeaPad on kernels
-    // without yogafan) every read returns None, which is "unknown", not
-    // "fans off" (fleet false-positive at 81°C).
-    let hottest = s.cpu_temp.max(s.dgpu_temp.max(-1.0));
-    let fan_ids = fans::ids();
-    let readings: Vec<Option<u32>> = fan_ids.iter().map(|id| fans::read_rpm(*id)).collect();
-    let any_readable = readings.iter().any(|r| r.is_some());
-    let any_airflow = readings.iter().any(|r| r.unwrap_or(0) > 0);
-    static FANS_OFF_STREAK: AtomicU32 = AtomicU32::new(0);
-    let streak = next_streak(
-        FANS_OFF_STREAK.load(Ordering::Relaxed),
-        hottest >= 80.0 && any_readable && !any_airflow,
-    );
-    FANS_OFF_STREAK.store(streak, Ordering::Relaxed);
+    let hottest = s.cpu_temp.max(s.dgpu_temp);
+    static FANS_OFF_STREAK: Mutex<u32> = Mutex::new(0);
+    let hit = confirmed_zero_airflow(hottest, placeholder, estimated, &readings);
+    let streak = {
+        let mut previous = FANS_OFF_STREAK.lock().unwrap_or_else(|e| e.into_inner());
+        *previous = next_streak(*previous, hit);
+        *previous
+    };
     if streak >= FANS_OFF_MIN_SAMPLES {
         out.push(fault(
             "fans_off_while_hot",
@@ -593,25 +624,10 @@ pub fn scan_faults() -> Vec<Fault> {
         ));
     }
 
-    // ── Config directory must be writable (persistence precursor) ───────
-    if let Some(dir) = config_dir() {
-        let probe = dir.join(".fault-probe");
-        match std::fs::write(&probe, b"ok") {
-            Ok(()) => {
-                let _ = std::fs::remove_file(&probe);
-            }
-            Err(e) => out.push(fault(
-                "config_dir_unwritable",
-                Severity::Critical,
-                format!("cannot write {}: {e}", dir.display()),
-            )),
-        }
-    } else {
-        out.push(fault(
-            "config_dir_missing",
-            Severity::Warning,
-            "config directory does not exist yet".to_string(),
-        ));
+    // Inspect the same path as the settings writer, without creating directories
+    // or a probe file. An absent but creatable directory is a normal first run.
+    if let Some(f) = check_config_storage(&config::config_location().0, check_access) {
+        out.push(f);
     }
 
     // ── Frequency capped without thermal cause ─────────────────────────
@@ -753,16 +769,53 @@ fn temp_mc(s: &sensors::SensorReadings) -> i32 {
     (s.cpu_temp * 1000.0) as i32
 }
 
-fn config_dir() -> Option<std::path::PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| {
-            let mut h = std::path::PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
-            h.push(".config");
-            h
-        });
-    let dir = base.join("legion-control");
-    dir.is_dir().then_some(dir)
+fn check_access(path: &std::path::Path, mode: libc::c_int) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    // SAFETY: path is a NUL-terminated C string valid for this call.
+    if unsafe { libc::faccessat(libc::AT_FDCWD, path.as_ptr(), mode, libc::AT_EACCESS) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn check_config_storage(
+    path: &std::path::Path,
+    access: impl Fn(&std::path::Path, libc::c_int) -> std::io::Result<()>,
+) -> Option<Fault> {
+    use std::io::ErrorKind::NotFound;
+    let dir = path.parent()?;
+    let result = (|| {
+        match std::fs::metadata(path) {
+            Ok(meta) if meta.is_file() => access(path, libc::R_OK)?,
+            Ok(_) => return Err(std::io::Error::other("settings path is not a regular file")),
+            Err(e) if e.kind() == NotFound => (),
+            Err(e) => return Err(e),
+        }
+
+        for ancestor in dir.ancestors() {
+            let ancestor = if ancestor.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                ancestor
+            };
+            match std::fs::metadata(ancestor) {
+                Ok(meta) if meta.is_dir() => {
+                    return access(ancestor, libc::W_OK | libc::X_OK);
+                }
+                Ok(_) => return Err(std::io::Error::other("config parent is not a directory")),
+                Err(e) if e.kind() == NotFound => (),
+                Err(e) => return Err(e),
+            }
+        }
+        Err(std::io::Error::other("no config parent found"))
+    })();
+    result.err().map(|e| fault(
+        "config_dir_unwritable",
+        Severity::Critical,
+        format!("cannot access settings storage: {e}"),
+    ))
 }
 
 // ─── Deployment / install-state checks ───────────────────────────────────
@@ -962,12 +1015,74 @@ mod tests {
     }
 
     #[test]
-    fn fan_rpms_fail_when_no_channel_has_a_backend() {
-        assert!(!fan_rpms_ok(&[BackendUnavailable, BackendUnavailable]));
-        assert!(!fan_rpms_ok(&[Readable, Unreadable]));
-        assert!(fan_rpms_ok(&[Readable, NotExposed]));
-        assert!(fan_rpms_ok(&[Readable, BackendUnavailable]));
-        assert!(fan_rpms_ok(&[]), "no channels is fans_enumerated's failure");
+    fn distinguishes_unsupported_missing_partial_and_broken_rpm() {
+        assert_eq!(fan_monitor(&[BackendUnavailable], true), FanMonitor::NotExposed);
+        assert_eq!(fan_monitor(&[NotExposed], false), FanMonitor::NotExposed);
+        assert_eq!(fan_monitor(&[BackendUnavailable], false), FanMonitor::BackendUnavailable);
+        assert_eq!(fan_monitor(&[Readable, Unreadable], false), FanMonitor::ReadFailed);
+        assert_eq!(fan_monitor(&[Readable, NotExposed], false), FanMonitor::Partial);
+        assert_eq!(fan_monitor(&[Readable, Readable], false), FanMonitor::Readable);
+    }
+
+    #[test]
+    fn distinguishes_confirmed_zero_rpm_from_unavailable_or_estimated_rpm() {
+        let zeros = [(Some(0), Readable), (Some(0), Readable)];
+        assert!(confirmed_zero_airflow(96.0, false, false, &zeros));
+        assert!(!confirmed_zero_airflow(79.9, false, false, &zeros));
+        assert!(!confirmed_zero_airflow(96.0, false, true, &zeros));
+        assert!(!confirmed_zero_airflow(96.0, true, false, &zeros));
+        assert!(!confirmed_zero_airflow(96.0, false, false, &[]));
+        for other in [(Some(1500), Readable), (None, Unreadable), (None, NotExposed), (None, BackendUnavailable)] {
+            assert!(!confirmed_zero_airflow(96.0, false, false, &[zeros[0], other]));
+        }
+    }
+
+    struct TestDir(std::path::PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let i = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "legion-storage-{}-{i}-{}", std::process::id(),
+                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path { &self.0 }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+    }
+
+    #[test]
+    fn config_storage_handles_first_run_without_touching_disk() {
+        let tmp = TestDir::new();
+        let file = tmp.path().join("legion-control/settings.json");
+        assert!(check_config_storage(&file, check_access).is_none());
+        assert!(!file.parent().unwrap().exists());
+        std::fs::create_dir(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, b"preserve").unwrap();
+        assert!(check_config_storage(&file, check_access).is_none());
+        assert_eq!(std::fs::read(&file).unwrap(), b"preserve");
+        assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn config_storage_reports_denial_or_non_directory() {
+        let tmp = TestDir::new();
+        let file = tmp.path().join("legion-control/settings.json");
+        let denied = check_config_storage(&file, |dir, mode| {
+            assert_eq!(dir, tmp.path());
+            assert_eq!(mode, libc::W_OK | libc::X_OK);
+            Err(std::io::Error::from_raw_os_error(libc::EACCES))
+        }).unwrap();
+        assert_eq!(denied.id, "config_dir_unwritable");
+        std::fs::write(file.parent().unwrap(), b"not a directory").unwrap();
+        assert_eq!(check_config_storage(&file, check_access).unwrap().id, "config_dir_unwritable");
     }
 
     #[test]
