@@ -329,6 +329,63 @@ fn selected_charge_type() -> Option<String> {
     r
 }
 
+/// Inspect the available limit without using the legacy UI's 100% fallback.
+pub(crate) fn diagnose_charge_limit() -> (bool, String) {
+    use std::fs::read_to_string;
+    let battery = bat_dir();
+    let legacy = conservation_path().map(read_to_string)
+        .unwrap_or_else(|| Err(std::io::ErrorKind::NotFound.into()));
+    charge_limit_diagnostic(
+        read_to_string(battery.join("charge_control_end_threshold")),
+        read_to_string(battery.join("charge_types")),
+        legacy,
+    )
+}
+
+fn charge_limit_diagnostic(
+    threshold: std::io::Result<String>,
+    types: std::io::Result<String>,
+    legacy: std::io::Result<String>,
+) -> (bool, String) {
+    let absent = [&threshold, &types, &legacy].iter().all(|r| {
+        r.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+    });
+    if let Some(percent) = threshold.ok().and_then(|v| v.trim().parse::<u32>().ok())
+        .filter(|pct| (1..=100).contains(pct)) {
+        return (true, format!("{percent}% via charge_control_end_threshold"));
+    }
+    if let Some(selected) = types.ok().and_then(|raw| parse_selection(&raw)) {
+        if selected.eq_ignore_ascii_case("Long_Life") {
+            return (true, "Long_Life enabled via charge_types (firmware-defined limit)".into());
+        }
+        if selected.eq_ignore_ascii_case("Standard") || selected.eq_ignore_ascii_case("Fast") {
+            return (true, "conservation disabled via charge_types".into());
+        }
+    }
+    match legacy.as_deref().map(str::trim) {
+        Ok("1") => (true, "enabled via conservation_mode (firmware-defined limit)".into()),
+        Ok("0") => (true, "disabled via conservation_mode".into()),
+        _ if absent => (true, "not exposed (optional)".into()),
+        _ => (false, "charge limit state unreadable or unrecognized".into()),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn charge_limit_diagnostic_distinguishes_numeric_limit_absence_and_bad_reads() {
+    fn missing() -> std::io::Result<String> { Err(std::io::ErrorKind::NotFound.into()) }
+    let limit = charge_limit_diagnostic(Ok("80\n".into()), missing(), missing());
+    assert_eq!(limit, (true, "80% via charge_control_end_threshold".into()));
+    assert_eq!(charge_limit_diagnostic(missing(), missing(), missing()), (true, "not exposed (optional)".into()));
+    let broken = || Err(std::io::ErrorKind::PermissionDenied.into());
+    assert!(!charge_limit_diagnostic(broken(), missing(), missing()).0);
+    assert!(!charge_limit_diagnostic(Ok("105".into()), Ok("[Custom]".into()), Ok("garbage".into())).0);
+    assert_eq!(charge_limit_diagnostic(missing(), Ok("Standard [Long_Life]".into()), missing()),
+        (true, "Long_Life enabled via charge_types (firmware-defined limit)".into()));
+    assert_eq!(charge_limit_diagnostic(Ok("0".into()), missing(), Ok("1".into())),
+        (true, "enabled via conservation_mode (firmware-defined limit)".into()));
+}
+
 /// Legacy boolean API — maps to ~60% conservation when on, Standard when off.
 pub fn set_conservation(on: bool) -> std::io::Result<()> {
     log::trace!("battery::set_conservation(on={on})");

@@ -115,8 +115,20 @@ fn next_streak(prev: u32, hit: bool) -> u32 {
 /// transient zero reads at 90 °C on 83F5 idle fan-stop raised false faults.
 const FANS_OFF_MIN_SAMPLES: u32 = 2;
 
-fn plaus(v: f64, lo: f64, hi: f64) -> bool {
-    (-20.0..=hi).contains(&v) && v >= lo || v == -1.0 // -1 = "no reading" sentinel
+fn valid_package_temp(v: f64) -> bool {
+    v > 0.0 && v <= 125.0
+}
+
+fn gpu_clock_stuck(clock_mhz: f64, temp: f64, power_w: f64) -> bool {
+    clock_mhz.is_finite()
+        && clock_mhz > 2500.0
+        && valid_package_temp(temp)
+        && temp < 40.0
+        && (0.0..10.0).contains(&power_w)
+}
+
+fn cool_enough_for_throttle_alert(cpu_temp: f64, threshold_mc: i32) -> bool {
+    valid_package_temp(cpu_temp) && cpu_temp * 1000.0 < f64::from(threshold_mc)
 }
 
 /// Run every read-only health check. Fast (<200 ms): no sampling sleeps.
@@ -158,19 +170,8 @@ pub fn run_self_checks() -> Vec<SelfCheck> {
             status
         },
     ));
-    let limit = battery::charge_limit_pct();
-    let source = if battery::charge_types().is_some() {
-        "charge_types"
-    } else if battery::conservation_mode().is_some() {
-        "conservation_mode"
-    } else {
-        "unreachable"
-    };
-    out.push(check(
-        "charge_limit_state",
-        source != "unreachable",
-        format!("{limit}% via {source}"),
-    ));
+    let (ok, detail) = battery::diagnose_charge_limit();
+    out.push(check("charge_limit_state", ok, detail));
 
     // Fans. Profile-fallback / static placeholder channels are model-table
     // guesses, not enumerated hardware.
@@ -223,7 +224,7 @@ pub fn run_self_checks() -> Vec<SelfCheck> {
     // Temperatures — source-agnostic: k10temp (AMD) or coretemp/x86_pkg_temp (Intel).
     let is_intel = device::detect().cpu_model.to_lowercase().contains("intel");
     let s = sensors::read_all();
-    let t_ok = plaus(s.cpu_temp, 0.0, 125.0);
+    let t_ok = valid_package_temp(s.cpu_temp);
     let cpu_detail = if s.cpu_temp == 0.0 {
         // Keep failure visible; Intel path should never leave 0 if coretemp exists.
         "0.0°C: no hwmon (k10temp/coretemp/thermal) reading".into()
@@ -237,7 +238,7 @@ pub fn run_self_checks() -> Vec<SelfCheck> {
     ));
     out.push(check(
         "dgpu_probe",
-        plaus(s.dgpu_temp, 0.0, 125.0),
+        s.dgpu_temp == -1.0 || valid_package_temp(s.dgpu_temp),
         if s.dgpu_temp == -1.0 {
             "powered down".into()
         } else {
@@ -311,16 +312,10 @@ pub fn run_self_checks() -> Vec<SelfCheck> {
     let (gpu_ok, gpu_detail) = gpu_mode::self_check(&gpu);
     out.push(check("gpu_mode", gpu_ok, gpu_detail));
 
-    // Platform profile.
-    let current = profile::current();
-    let in_choices = profile::choices()
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(&current));
-    out.push(check(
-        "platform_profile",
-        !current.is_empty() && in_choices,
-        current,
-    ));
+    // Read the current value and choices from one provider; comparing
+    // different handlers produces false failures on multi-driver systems.
+    let (ok, detail) = profile::diagnose_profile();
+    out.push(check("platform_profile", ok, detail));
 
     // PPT surface (informational — models differ legitimately).
     let limits = profile::gpu_ppt_limits();
@@ -648,13 +643,13 @@ pub fn scan_faults() -> Vec<Fault> {
             // governor is holding a prior cap in the restore hysteresis band
             // (fleet false-positive ~82°C on Legion while fans spin normally).
             let cold_enough_mc = restore_mc - 15_000;
-            if cur < cap_threshold && temp_mc(&s) < cold_enough_mc {
+            if cur < cap_threshold && cool_enough_for_throttle_alert(s.cpu_temp, cold_enough_mc) {
                 out.push(fault(
                     "throttled_without_heat",
                     Severity::Warning,
                     format!(
-                        "capped at {cur} kHz while CPU is {:.1}°C (< restore {:.0}°C)",
-                        temp_mc(&s) as f64 / 1000.0,
+                        "capped at {cur} kHz while CPU is {:.1}°C (restore {:.0}°C)",
+                        s.cpu_temp,
                         restore_mc as f64 / 1000.0
                     ),
                 ));
@@ -706,7 +701,7 @@ pub fn scan_faults() -> Vec<Fault> {
     }
 
     // ── dGPU clock stuck at max while cool (possible driver issue) ──────
-    if s.dgpu_clock > 2500.0 && s.dgpu_temp < 40.0 && s.dgpu_power < 10.0 {
+    if gpu_clock_stuck(s.dgpu_clock, s.dgpu_temp, s.dgpu_power) {
         out.push(fault(
             "dgpu_clock_stuck",
             Severity::Info,
@@ -763,10 +758,6 @@ pub fn scan_faults() -> Vec<Fault> {
     let infos = out.iter().filter(|f| f.severity == Severity::Info).count();
     log::debug!("fault scan: done: {criticals} critical / {warnings} warning / {infos} info");
     out
-}
-
-fn temp_mc(s: &sensors::SensorReadings) -> i32 {
-    (s.cpu_temp * 1000.0) as i32
 }
 
 fn check_access(path: &std::path::Path, mode: libc::c_int) -> std::io::Result<()> {
@@ -1092,6 +1083,19 @@ mod tests {
         assert!(!is_placeholder_fan_backend("lenovo_wmi_other"));
         assert!(!is_placeholder_fan_backend("legion_hwmon"));
         assert!(!is_placeholder_fan_backend("ec-fallback"));
+    }
+
+    #[test]
+    fn missing_package_readings_cannot_be_used_as_cool_temperatures() {
+        for temp in [-1.0, 0.0, f64::NAN, f64::INFINITY] {
+            assert!(!valid_package_temp(temp));
+            assert!(!gpu_clock_stuck(3000.0, temp, 5.0));
+            assert!(!cool_enough_for_throttle_alert(temp, 65_000));
+        }
+        assert!(!gpu_clock_stuck(3000.0, 36.0, -1.0));
+        assert!(!gpu_clock_stuck(3000.0, 36.0, f64::NAN));
+        assert!(gpu_clock_stuck(3000.0, 36.0, 5.0));
+        assert!(cool_enough_for_throttle_alert(50.0, 65_000));
     }
 
     #[test]

@@ -122,6 +122,65 @@ pub fn choices() -> Vec<String> {
     }
 }
 
+type ProfilePair = (std::io::Result<String>, std::io::Result<String>);
+
+/// Read-only check. Deliberately separate from choosing a handler for writes.
+pub(crate) fn diagnose_profile() -> (bool, String) {
+    let mut paths: Vec<_> = fs::read_dir(CLASS_DIR)
+        .into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    paths.sort_unstable();
+    let class = paths.iter().map(|path| {
+        (fs::read_to_string(path.join("profile")), fs::read_to_string(path.join("choices")))
+    });
+    profile_diagnostic(class, (fs::read_to_string(LEGACY_PROFILE), fs::read_to_string(LEGACY_CHOICES)))
+}
+
+fn profile_diagnostic(class: impl IntoIterator<Item = ProfilePair>, legacy: ProfilePair) -> (bool, String) {
+    use std::io::ErrorKind::NotFound;
+    let missing = |r: &std::io::Result<String>| r.as_ref().is_err_and(|e| e.kind() == NotFound);
+    let mut found = false;
+    let mut invalid = false;
+    for (profile, choices, aggregate) in class.into_iter().map(|(p, c)| (p, c, false))
+        .chain(std::iter::once((legacy.0, legacy.1, true))) {
+        if missing(&profile) && missing(&choices) {
+            continue;
+        }
+        found = true;
+        if let (Ok(profile), Ok(choices)) = (profile, choices) {
+            let profile = profile.trim();
+            if !profile.is_empty() && (choices.split_whitespace().any(|c| c.eq_ignore_ascii_case(profile))
+                || (aggregate && profile.eq_ignore_ascii_case("custom"))) {
+                return (true, profile.to_owned());
+            }
+            invalid = true;
+        }
+    }
+    if invalid {
+        (false, "current profile not listed by its provider".into())
+    } else if found {
+        (false, "platform profile or choices unreadable".into())
+    } else {
+        (true, "not exposed (optional)".into())
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn profile_diagnostic_keeps_provider_pairs_and_handles_aggregate_custom() {
+    fn pair(p: &str, c: &str) -> ProfilePair { (Ok(p.into()), Ok(c.into())) }
+    fn missing() -> ProfilePair {
+        let e = || std::io::Error::from(std::io::ErrorKind::NotFound);
+        (Err(e()), Err(e()))
+    }
+    let class_valid = profile_diagnostic([pair("performance", "balanced quiet"), pair(" quiet ", "quiet balanced")], missing());
+    assert_eq!(class_valid, (true, "quiet".into()));
+    assert!(!profile_diagnostic([pair("performance", "quiet"), pair("quiet", "performance")], missing()).0);
+    assert!(!profile_diagnostic([pair("custom", "quiet")], missing()).0);
+    assert_eq!(profile_diagnostic([], pair("custom", "balanced")), (true, "custom".into()));
+    assert_eq!(profile_diagnostic([], missing()), (true, "not exposed (optional)".into()));
+    assert!(!profile_diagnostic([(Err(std::io::ErrorKind::PermissionDenied.into()), Ok("quiet".into()))], missing()).0);
+}
+
 /// Known-dangerous platform profile writes, keyed by BIOS version prefix.
 /// `(bios match, profile, reason)`. A match is a prefix of the DMI BIOS
 /// version, so `"Q7CN"` covers every Q7CN build and `"LPCN65WW"` one build.

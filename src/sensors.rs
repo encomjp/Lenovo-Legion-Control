@@ -216,40 +216,45 @@ pub struct NvmeReading {
 /// Composite temperature and `tempN_max` / `tempN_crit` for every NVMe hwmon.
 /// N is the channel labelled "Composite" (falls back to temp1).
 pub fn nvme_readings() -> Vec<NvmeReading> {
-    let milli = |p: PathBuf| read_int(&p).map(|v| v as f64 / 1000.0).filter(|v| *v > 0.0);
-    let mut out = Vec::new();
-    for hw in find_hwmon("nvme") {
-        let mut n = 1;
-        for entry in read_dir_entries(&hw) {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if let Some(idx) = fname.strip_suffix("_label") {
-                if read_file(&entry.path()).is_some_and(|l| l.eq_ignore_ascii_case("Composite")) {
-                    if let Some(num) = idx.strip_prefix("temp").and_then(|d| d.parse::<u32>().ok())
-                    {
-                        n = num;
-                    }
-                }
-            }
-        }
-        if let Some(temp) = milli(hw.join(format!("temp{n}_input"))) {
-            out.push(NvmeReading {
-                temp,
-                max: milli(hw.join(format!("temp{n}_max"))),
-                crit: milli(hw.join(format!("temp{n}_crit"))),
-            });
-        }
-    }
-    out
+    find_hwmon("nvme").iter().filter_map(|path| read_nvme(path)).collect()
 }
 
-/// `(warn, critical)` fault thresholds for an NVMe drive: warn at
-/// `max - 5`, critical at `max` (or `crit` when `max` is absent). Falls back
-/// to 70/84 °C when the drive reports no plausible limit.
+fn read_nvme(hw: &Path) -> Option<NvmeReading> {
+    let milli = |suffix: &str, channel| {
+        read_int(&hw.join(format!("temp{channel}_{suffix}")))
+            .map(|v| v as f64 / 1000.0)
+            .filter(|v| *v > 0.0)
+    };
+    let channel = read_dir_entries(hw)
+        .into_iter()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let index = name.to_str()?.strip_prefix("temp")?.strip_suffix("_label")?.parse::<u32>().ok()?;
+            read_file(&entry.path()).filter(|label| label.eq_ignore_ascii_case("Composite"))?;
+            Some(index)
+        })
+        .min()
+        .unwrap_or(1);
+
+    Some(NvmeReading {
+        temp: milli("input", channel)?,
+        max: milli("max", channel),
+        crit: milli("crit", channel),
+    })
+}
+
+/// Use both distinct hwmon limits: the configurable upper temperature
+/// threshold is a warning; the controller's critical temperature is critical.
+/// Software defaults apply only when the corresponding firmware value is missing.
 pub fn nvme_fault_thresholds(max: Option<f64>, crit: Option<f64>) -> (f64, f64) {
     let plausible = |v: &f64| (40.0..=125.0).contains(v);
-    match max.filter(plausible).or(crit.filter(plausible)) {
-        Some(limit) => (limit - 5.0, limit),
-        None => (70.0, 84.0),
+    let warning = max.filter(plausible);
+    let critical = crit.filter(plausible);
+    match (warning, critical) {
+        (Some(w), Some(c)) if w < c => (w, c),
+        (_, Some(c)) => (70.0f64.min(c - 5.0), c),
+        (Some(w), None) => (w, 84.0f64.max(w + 5.0)),
+        (None, None) => (70.0, 84.0),
     }
 }
 
@@ -510,64 +515,8 @@ pub fn read_all() -> SensorReadings {
     }
 
     // ─── NVMe SSDs (prefer Composite label; fall back to temp1) ───
-    let mut nvme_drives = 0usize;
-    for hw in find_hwmon("nvme") {
-        nvme_drives += 1;
-        let mut composite = None;
-        let mut fallback = None;
-        for entry in read_dir_entries(&hw) {
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.ends_with("_label") {
-                if let Some(label) = read_file(&entry.path()) {
-                    let input_path = hw.join(fname.replace("_label", "_input"));
-                    if let Some(val) = read_int(&input_path) {
-                        let temp = val as f64 / 1000.0;
-                        if label.eq_ignore_ascii_case("Composite") {
-                            log::trace!(
-                                "sensors::read_all: nvme {} Composite={temp}",
-                                hw.display()
-                            );
-                            composite = Some(temp);
-                        } else if fallback.is_none() && fname.starts_with("temp") {
-                            log::trace!(
-                                "sensors::read_all: nvme {} fallback {fname}={temp}",
-                                hw.display()
-                            );
-                            fallback = Some(temp);
-                        }
-                    }
-                }
-            }
-        }
-        let source = if composite.is_some() {
-            "Composite"
-        } else {
-            "fallback"
-        };
-        if let Some(t) = composite.or(fallback) {
-            log::debug!(
-                "sensors::read_all: nvme drive {} → {source} temp wins: {t}",
-                hw.display()
-            );
-            s.ssd_composite.push(t);
-        } else if let Some(val) = read_int(&hw.join("temp1_input")) {
-            s.ssd_composite.push(val as f64 / 1000.0);
-            log::debug!(
-                "sensors::read_all: nvme drive {} → temp1_input wins: {:.1}",
-                hw.display(),
-                val as f64 / 1000.0
-            );
-        } else {
-            log::warn!(
-                "sensors::read_all: nvme drive {} yielded no usable temperature",
-                hw.display()
-            );
-        }
-    }
-    log::debug!(
-        "sensors::read_all: nvme drives scanned: {nvme_drives}, ssd_composite readings: {}",
-        s.ssd_composite.len()
-    );
+    s.ssd_composite = nvme_readings().into_iter().map(|reading| reading.temp).collect();
+    log::debug!("sensors::read_all: {} NVMe composite readings", s.ssd_composite.len());
 
     // ─── RAM (spd5118) ───
     let mut spd_found = 0usize;
@@ -890,14 +839,43 @@ pub(crate) fn select_ssd_temp(
 #[cfg(test)]
 mod tests {
     #[test]
-    fn nvme_thresholds_use_drive_limits_with_fallback() {
+    fn nvme_thresholds_distinguish_warning_and_critical_with_fallback() {
         use super::nvme_fault_thresholds as t;
-        assert_eq!(t(Some(82.85), Some(84.85)), (77.85, 82.85));
-        assert_eq!(t(None, Some(94.85)), (89.85, 94.85));
+        assert_eq!(t(Some(75.0), Some(85.0)), (75.0, 85.0));
+        assert_eq!(t(Some(82.85), Some(84.85)), (82.85, 84.85));
+        assert_eq!(t(Some(78.0), None), (78.0, 84.0));
+        assert_eq!(t(Some(90.0), None), (90.0, 95.0));
+        assert_eq!(t(None, Some(94.85)), (70.0, 94.85));
+        assert_eq!(t(Some(95.0), Some(80.0)), (70.0, 80.0));
+        assert_eq!(t(None, Some(68.0)), (63.0, 68.0));
         assert_eq!(t(None, None), (70.0, 84.0));
-        // Implausible limits (0 / garbage) are ignored.
         assert_eq!(t(Some(0.0), Some(300.0)), (70.0, 84.0));
-        assert_eq!(t(Some(0.0), Some(84.85)), (79.85, 84.85));
+        assert_eq!(t(Some(f64::NAN), Some(84.85)), (70.0, 84.85));
+    }
+
+    #[test]
+    fn nvme_temperature_and_limits_always_come_from_the_same_channel() {
+        let root = std::env::temp_dir().join(format!("legion-nvme-fixture-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        }
+        let root = Cleanup(root);
+        let write = |name, value| std::fs::write(root.0.join(name), value).unwrap();
+        write("temp1_input", "95000");
+        write("temp1_max", "65000");
+        write("temp1_crit", "72000");
+        assert_eq!(read_nvme(&root.0).unwrap().temp, 95.0);
+        write("temp2_label", "coMPosite");
+        write("temp2_input", "77000");
+        write("temp2_max", "75000");
+        write("temp2_crit", "85000");
+        assert_eq!(read_nvme(&root.0), Some(NvmeReading {
+            temp: 77.0, max: Some(75.0), crit: Some(85.0)
+        }));
+        write("temp2_input", "garbage");
+        assert_eq!(read_nvme(&root.0), None);
     }
 
     use super::*;
