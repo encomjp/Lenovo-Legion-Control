@@ -1303,6 +1303,62 @@ fn rgb_health_str(h: rgb_panic::Health) -> &'static str {
     }
 }
 
+/// The diagnostics transport prefixes non-success responses with their numeric
+/// HTTP status. Only a verified 429 applies the rate-limit cooldown; do not
+/// match the response body or transport stderr, which are arbitrary text.
+#[derive(Default)]
+struct TelemetryRateBackoff {
+    delay_secs: u64,
+}
+
+impl TelemetryRateBackoff {
+    fn next_delay(&mut self, interval: u64, error: Option<&str>) -> u64 {
+        const MIN_COOLDOWN_SECS: u64 = 120;
+        const MAX_COOLDOWN_SECS: u64 = 900;
+
+        if !error.is_some_and(|e| e.starts_with("HTTP 429: ")) {
+            self.delay_secs = 0;
+            return interval;
+        }
+        let floor = interval.saturating_mul(2).max(MIN_COOLDOWN_SECS);
+        self.delay_secs = self
+            .delay_secs
+            .saturating_mul(2)
+            .max(floor)
+            .min(MAX_COOLDOWN_SECS);
+        // Long, user-selected intervals must never become shorter.
+        interval.max(self.delay_secs)
+    }
+}
+
+#[cfg(test)]
+mod telemetry_rate_backoff_tests {
+    use super::TelemetryRateBackoff;
+
+    const RATE_LIMITED: Option<&str> = Some("HTTP 429: {\"detail\":\"slow down\"}");
+
+    #[test]
+    fn bounded_cooldown_doubles_and_recovers() {
+        let mut backoff = TelemetryRateBackoff::default();
+        for delay in [120, 240, 480, 900, 900] {
+            assert_eq!(backoff.next_delay(60, RATE_LIMITED), delay);
+        }
+        assert_eq!(backoff.next_delay(60, None), 60);
+        assert_eq!(backoff.next_delay(60, RATE_LIMITED), 120);
+    }
+
+    #[test]
+    fn preserves_long_configured_cadence_and_ignores_non_429() {
+        let mut backoff = TelemetryRateBackoff::default();
+        assert_eq!(backoff.next_delay(15, RATE_LIMITED), 120);
+        assert_eq!(backoff.next_delay(3600, RATE_LIMITED), 3600);
+        assert_eq!(backoff.next_delay(60, Some("HTTP 401: server body mentions HTTP 429: ")), 60);
+        assert_eq!(backoff.next_delay(60, Some("curl unavailable: HTTP 429: ")), 60);
+        assert_eq!(backoff.next_delay(60, Some("HTTP 4290: invalid status")), 60);
+        assert_eq!(backoff.next_delay(60, RATE_LIMITED), 120);
+    }
+}
+
 /// Telemetry push scheduler — gzipped diagnostics every `auto_interval_secs`
 /// (default 60 s) while opted in. Respects the config live: flipping the
 /// Settings switch off stops sends on the next tick without a daemon restart.
@@ -1319,6 +1375,7 @@ fn telemetry_scheduler(shutdown: Arc<AtomicBool>) {
     }
     let mut last_deep: Option<(std::time::Instant, String)> = None;
     let mut first_push = true;
+    let mut rate_backoff = TelemetryRateBackoff::default();
     loop {
         let cfg = config::get().diagnostics;
         if !cfg.enabled || cfg.auto_interval_secs == 0 {
@@ -1374,6 +1431,7 @@ fn telemetry_scheduler(shutdown: Arc<AtomicBool>) {
             }
             None => legion_core::diagnostics::collect_and_send(None),
         };
+        let delay = rate_backoff.next_delay(interval, result.as_ref().err().map(String::as_str));
         match result {
             Ok(_) => log::debug!(
                 "telemetry push sent (interval {interval}s, gzip, deep={:?})",
@@ -1382,12 +1440,15 @@ fn telemetry_scheduler(shutdown: Arc<AtomicBool>) {
             Err(e) if e.contains("skipping duplicate send") => {
                 log::trace!("telemetry push dedup-skipped: {e}");
             }
+            Err(e) if e.starts_with("HTTP 429: ") => {
+                log::warn!("telemetry server rate-limited the upload (HTTP 429); next attempt in {delay}s");
+            }
             Err(e) => log::warn!("telemetry push failed: {e}"),
         }
-        // Sleep the interval in 100 ms slices so shutdown is prompt.
+        // Sleep in 100 ms slices so shutdown remains prompt during backoff.
         if sleep_interruptible(
             &shutdown,
-            Duration::from_secs(interval),
+            Duration::from_secs(delay),
             Duration::from_millis(100),
         ) {
             log::info!("telemetry-push thread stopped");
