@@ -48,9 +48,11 @@ fn ranked_model_tachometers(
                 if input.is_file() {
                     exposed += 1;
                 }
-                if let Some(rpm) = std::fs::read_to_string(input).ok()
+                if let Some(rpm) = std::fs::read_to_string(input)
+                    .ok()
                     .and_then(|v| v.trim().parse::<u32>().ok())
-                    .filter(|&v| v <= MAX_PLAUSIBLE_FAN_RPM) {
+                    .filter(|&v| v <= MAX_PLAUSIBLE_FAN_RPM)
+                {
                     valid += 1;
                     spins |= rpm > 0;
                 }
@@ -76,7 +78,9 @@ fn model_fan_hwmon(policy: &FanRpmFallback) -> Option<Arc<FanHwmon>> {
     static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
     let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((at, candidate)) = cache.as_ref() {
-        if at.elapsed() < Duration::from_secs(10) && candidate.as_ref().is_none_or(|v| v.1.is_dir()) {
+        if at.elapsed() < Duration::from_secs(10)
+            && candidate.as_deref().is_none_or(hwmon_source_current)
+        {
             return candidate.clone();
         }
     }
@@ -85,34 +89,50 @@ fn model_fan_hwmon(policy: &FanRpmFallback) -> Option<Arc<FanHwmon>> {
     candidate
 }
 
-/// Resolve the fan sysfs backend once (stable for machine uptime) instead of
-/// re-scanning `/sys/class/hwmon` on every read/write — the UI polls RPM
-/// every 2 s per fan, and each old call locked the hwmon cache mutex and
-/// cloned a `Vec<PathBuf>`. A miss is cached too (re-probed every 60 s) so
-/// machines without any backend don't re-run discovery on every poll.
+type RpmCache = Option<(Instant, Option<Arc<FanHwmon>>)>;
+const RPM_BACKEND_TTL: Duration = Duration::from_secs(30);
+
+fn cached_tachometer(
+    cache: &mut RpmCache,
+    now: Instant,
+    current: impl Fn(&FanHwmon) -> bool,
+    discover: impl FnOnce() -> Option<FanHwmon>,
+) -> Option<Arc<FanHwmon>> {
+    if let Some((at, selected)) = cache.as_ref() {
+        match selected {
+            Some(source)
+                if now.saturating_duration_since(*at) < RPM_BACKEND_TTL && current(source) =>
+            {
+                return Some(Arc::clone(source));
+            }
+            None if !reprobe_due(Some(*at), now) => return None,
+            _ => {}
+        }
+    }
+    let fresh = discover().map(Arc::new);
+    *cache = Some((now, fresh.clone()));
+    fresh
+}
+
+fn hwmon_source_current((driver, path): &FanHwmon) -> bool {
+    driver == "ec-fallback"
+        || std::fs::read_to_string(path.join("name")).is_ok_and(|name| name.trim() == driver)
+}
+
+/// Expire positive as well as negative RPM discoveries. Hotplug/resume may move a
+/// driver onto another hwmon number or reuse the old number for an unrelated chip.
 fn fan_hwmon() -> Option<Arc<FanHwmon>> {
     if let Some(policy) = model_rpm_policy() {
         return model_fan_hwmon(policy);
     }
-    static BACKEND: OnceLock<Arc<FanHwmon>> = OnceLock::new();
-    static LAST_MISS: Mutex<Option<Instant>> = Mutex::new(None);
-    if let Some(backend) = BACKEND.get() {
-        return Some(Arc::clone(backend));
-    }
-    let mut last_miss = LAST_MISS.lock().unwrap_or_else(|e| e.into_inner());
-    if !reprobe_due(*last_miss, Instant::now()) {
-        return None;
-    }
-    match discover_fan_hwmon() {
-        Some(discovered) => {
-            let _ = BACKEND.set(Arc::new(discovered));
-            BACKEND.get().cloned()
-        }
-        None => {
-            *last_miss = Some(Instant::now());
-            None
-        }
-    }
+    static CACHE: Mutex<RpmCache> = Mutex::new(None);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    cached_tachometer(
+        &mut cache,
+        Instant::now(),
+        hwmon_source_current,
+        discover_fan_hwmon,
+    )
 }
 
 fn has_fan_inputs(hw: &std::path::Path) -> bool {
@@ -349,7 +369,8 @@ pub fn rpm_status(fan: u8) -> (Option<u32>, FanRpmState) {
         return (None, FanRpmState::NotExposed);
     }
     match read_fan_u32(fan, "read_rpm", &path)
-        .filter(|&rpm| model_rpm_policy().is_none() || rpm <= MAX_PLAUSIBLE_FAN_RPM) {
+        .filter(|&rpm| model_rpm_policy().is_none() || rpm <= MAX_PLAUSIBLE_FAN_RPM)
+    {
         Some(rpm) => (Some(rpm), FanRpmState::Readable),
         None => (None, FanRpmState::Unreadable),
     }
@@ -411,7 +432,11 @@ pub(crate) fn monitoring_channels() -> Vec<FanCapability> {
         for &id in policy.fan_ids {
             if !caps.iter().any(|c| c.id == id) {
                 caps.push(FanCapability {
-                    id, title: format!("Fan {id}"), min_rpm: 0, max_rpm: 0, current_rpm: 0,
+                    id,
+                    title: format!("Fan {id}"),
+                    min_rpm: 0,
+                    max_rpm: 0,
+                    current_rpm: 0,
                 });
             }
         }
@@ -420,9 +445,21 @@ pub(crate) fn monitoring_channels() -> Vec<FanCapability> {
     caps
 }
 
+fn same_fan_source(
+    rpm: Option<&FanHwmon>,
+    control: Option<&FanHwmon>,
+    sampled_driver: &str,
+) -> bool {
+    match (rpm, control) {
+        (Some(tach), Some(target)) => tach.0 == sampled_driver && tach == target,
+        _ => false,
+    }
+}
+
 pub(crate) fn rpm_matches_control_backend(rpm_backend: &str) -> bool {
-    model_rpm_policy().is_none()
-        || fan_control_hwmon().is_some_and(|(name, _)| name == rpm_backend)
+    let rpm = fan_hwmon();
+    let control = fan_control_hwmon().filter(|input| hwmon_source_current(input));
+    same_fan_source(rpm.as_deref(), control, rpm_backend)
 }
 
 pub fn backend_name() -> String {
@@ -440,10 +477,16 @@ pub fn rpm_backend_name() -> Option<String> {
 /// RPM source, so this is decidable without root (the GUI cannot read
 /// debugfs itself but displays the daemon's numbers).
 pub fn rpm_estimated() -> bool {
-    let hwmon_tach = ["lenovo_wmi_other", "legion_hwmon", "yogafan"]
-        .into_iter()
-        .any(|name| hwmon_by_name(name).is_some_and(|hw| has_fan_inputs(&hw)));
-    !hwmon_tach && !dmi_ec_layout().is_some_and(|c| c.verified)
+    let selected = rpm_backend_name();
+    // An unprivileged GUI may have only the daemon's values. With no local
+    // backend, keep the same conservative estimate convention for those readings.
+    let may_use_ec = matches!(selected.as_deref(), None | Some("ec-fallback"));
+    let ec_verified = may_use_ec && dmi_ec_layout().is_some_and(|layout| layout.verified);
+    rpm_is_estimated(selected.as_deref(), ec_verified)
+}
+
+fn rpm_is_estimated(source: Option<&str>, ec_verified: bool) -> bool {
+    matches!(source, None | Some("ec-fallback")) && !ec_verified
 }
 
 /// Active EC-fallback layout name ("loq-ec" …), `None` for any other backend.
@@ -1051,6 +1094,57 @@ mod tests {
     }
 
     #[test]
+    fn rpm_cache_drops_a_reused_or_removed_hwmon_path() {
+        let now = Instant::now();
+        let old = ("legion_hwmon".to_owned(), PathBuf::from("old"));
+        let new = ("legion_hwmon".to_owned(), PathBuf::from("new"));
+        let mut cache = None;
+        assert_eq!(
+            cached_tachometer(&mut cache, now, |_| true, || Some(old.clone())).as_deref(),
+            Some(&old)
+        );
+        assert_eq!(
+            cached_tachometer(
+                &mut cache,
+                now,
+                |v| v == &old,
+                || panic!("fresh valid cache")
+            )
+            .as_deref(),
+            Some(&old)
+        );
+        assert_eq!(
+            cached_tachometer(&mut cache, now, |v| v != &old, || Some(new.clone())).as_deref(),
+            Some(&new)
+        );
+        assert!(cached_tachometer(&mut cache, now + RPM_BACKEND_TTL, |_| true, || None).is_none());
+    }
+
+    #[test]
+    fn stalled_target_requires_the_same_read_and_control_source() {
+        let a = ("lenovo_wmi_other".into(), PathBuf::from("hwmon4"));
+        let same_driver_other_path = ("lenovo_wmi_other".into(), PathBuf::from("hwmon7"));
+        let other_driver = ("yogafan".into(), PathBuf::from("hwmon4"));
+        assert!(same_fan_source(Some(&a), Some(&a), "lenovo_wmi_other"));
+        assert!(!same_fan_source(
+            Some(&a),
+            Some(&same_driver_other_path),
+            "lenovo_wmi_other"
+        ));
+        assert!(!same_fan_source(Some(&other_driver), Some(&a), "yogafan"));
+        assert!(!same_fan_source(Some(&a), Some(&a), "yogafan"));
+        assert!(!same_fan_source(Some(&a), None, "lenovo_wmi_other"));
+    }
+
+    #[test]
+    fn only_selected_or_unknown_ec_sources_are_estimated() {
+        assert!(rpm_is_estimated(Some("ec-fallback"), false));
+        assert!(!rpm_is_estimated(Some("ec-fallback"), true));
+        assert!(!rpm_is_estimated(Some("yogafan"), false));
+        assert!(rpm_is_estimated(None, false));
+    }
+
+    #[test]
     fn ec_layout_follows_bios_family() {
         let pick = |b, v| ec_layout_for_family(b, v).map(|c| (c.layout, c.verified));
         assert_eq!(pick("J2CN", ""), Some(("ideapad-ec", true)));
@@ -1172,8 +1266,14 @@ mod tests {
 
     #[test]
     fn layout_reason_tokens() {
-        assert_eq!(ec_layout_reason_for("J2CN", ""), "bios-family:J2CN:verified");
-        assert_eq!(ec_layout_reason_for("H3CN", ""), "bios-family:H3CN:unverified");
+        assert_eq!(
+            ec_layout_reason_for("J2CN", ""),
+            "bios-family:J2CN:verified"
+        );
+        assert_eq!(
+            ec_layout_reason_for("H3CN", ""),
+            "bios-family:H3CN:unverified"
+        );
         assert_eq!(
             ec_layout_reason_for("ZZZZ", "LOQ 15IRH8"),
             "product-version:unverified"
@@ -1206,7 +1306,9 @@ fn lpcn_rpm_fallback_reads_fixture_backends_without_loading_a_module() {
     std::fs::create_dir(&root).unwrap();
     struct Cleanup(PathBuf);
     impl Drop for Cleanup {
-        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.0); }
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
     let root = Cleanup(root);
     let policy = models::fan_rpm_fallback("82WS", "LPCN65WW").unwrap();
@@ -1219,17 +1321,37 @@ fn lpcn_rpm_fallback_reads_fixture_backends_without_loading_a_module() {
     assert_eq!(choose(), None);
     write("yogafan", 1, "0");
     write("yogafan", 2, "0");
-    assert_eq!(choose().as_deref(), Some("yogafan"), "only source: retain zero");
+    assert_eq!(
+        choose().as_deref(),
+        Some("yogafan"),
+        "only source: retain zero"
+    );
     write("lenovo_wmi_other", 1, "65535");
     write("lenovo_wmi_other", 2, "garbage");
-    assert_eq!(choose().as_deref(), Some("yogafan"), "unusable primary falls back");
+    assert_eq!(
+        choose().as_deref(),
+        Some("yogafan"),
+        "unusable primary falls back"
+    );
     write("legion_hwmon", 1, "2100");
-    assert_eq!(choose().as_deref(), Some("yogafan"), "require a complete alternate");
+    assert_eq!(
+        choose().as_deref(),
+        Some("yogafan"),
+        "require a complete alternate"
+    );
     write("legion_hwmon", 2, "2000");
     assert_eq!(choose().as_deref(), Some("legion_hwmon"));
     write("lenovo_wmi_other", 1, "0");
     write("lenovo_wmi_other", 2, "0");
-    assert_eq!(choose().as_deref(), Some("legion_hwmon"), "rotating source wins over zeros");
+    assert_eq!(
+        choose().as_deref(),
+        Some("legion_hwmon"),
+        "rotating source wins over zeros"
+    );
     write("lenovo_wmi_other", 1, "2200");
-    assert_eq!(choose().as_deref(), Some("lenovo_wmi_other"), "healthy primary wins a tie");
+    assert_eq!(
+        choose().as_deref(),
+        Some("lenovo_wmi_other"),
+        "healthy primary wins a tie"
+    );
 }

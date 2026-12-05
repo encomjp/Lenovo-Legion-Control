@@ -708,21 +708,10 @@ fn apply_package_update(
     let install = package_install_script(kind)?;
     let (dest, sha256) = download_verified(asset, kind, &info.version, &mut progress)?;
     progress(UpdatePhase::Installing, asset.size, Some(asset.size));
-    let script = format!("{ROOT_STAGE_PRELUDE}\n{install}\n");
+    let script = staged_package_script(install);
     let result = pkexec_staged(&script, &dest, &sha256);
     let _ = fs::remove_file(&dest);
     result?;
-    // Permanent fix for v0.2.6 daemon-stale telemetry (83RU CachyOS):
-    // Package hooks (Arch post_upgrade try-restart, Debian postinst) are
-    // unreliable under pkexec's minimal env / when the service was idle.
-    // Force a daemon restart here so telemetry app_version flips immediately.
-    let _ = Command::new("pkexec")
-        .args([
-            "/bin/sh",
-            "-c",
-            "systemctl daemon-reload >/dev/null 2>&1; systemctl try-restart legion-control.service >/dev/null 2>&1 || systemctl restart legion-control.service >/dev/null 2>&1 || true",
-        ])
-        .status();
     let relaunch =
         std::env::current_exe().unwrap_or_else(|_| PathBuf::from("/usr/bin/legion-settings"));
     Ok(ApplyOutcome {
@@ -763,6 +752,22 @@ if [ "$got" != "$want" ]; then
     echo "legion-update: staged copy does not match the verified sha256; refusing to install" >&2
     exit 1
 fi"#;
+
+/// Keep install and service refresh in the same authenticated transaction. A package
+/// may already be installed when a refresh fails, which the UI must not report as a
+/// successful update or imply that installing it again is necessary.
+const PACKAGE_REFRESH_SCRIPT: &str = r#"if ! systemctl daemon-reload; then
+    echo "Package installed, but systemd could not reload the Legion Control service. Reload systemd and restart the service manually." >&2
+    exit 1
+fi
+if ! systemctl try-restart legion-control.service; then
+    echo "Package installed, but the Legion Control service could not restart. Check the service log before relaunching." >&2
+    exit 1
+fi"#;
+
+fn staged_package_script(install: &str) -> String {
+    format!("{ROOT_STAGE_PRELUDE}\n{install}\n{PACKAGE_REFRESH_SCRIPT}\n")
+}
 
 fn package_install_script(kind: InstallKind) -> Result<&'static str, String> {
     match kind {
@@ -832,7 +837,17 @@ install -Dm755 "$cli" /usr/local/bin/legion-cli
 install -Dm755 "$daemon" /usr/local/bin/legion-daemon
 install -Dm755 "$settings" /usr/local/bin/legion-settings
 if [ -n "$helper" ]; then install -Dm755 "$helper" /usr/local/libexec/legion-control-setup; fi
-systemctl try-restart legion-control.service >/dev/null 2>&1 || true"#;
+systemctl try-restart legion-control.service"#;
+
+// A failed copy, state-file write, or daemon restart must reach pkexec's caller.
+const SOURCE_INSTALL_SCRIPT: &str = r#"set -eu
+install -Dm755 "$1" /usr/local/bin/legion-cli
+install -Dm755 "$2" /usr/local/bin/legion-daemon
+install -Dm755 "$3" /usr/local/bin/legion-settings
+install -Dm755 "$4" /usr/local/libexec/legion-control-setup
+mkdir -p /var/lib/legion-control
+printf '%s\n' "$5" > /var/lib/legion-control/source-tree
+systemctl try-restart legion-control.service"#;
 
 fn apply_source_update(
     info: &ReleaseInfo,
@@ -885,15 +900,8 @@ fn apply_source_update(
     }
 
     progress(UpdatePhase::Installing, 0, None);
-    let script = "install -Dm755 \"$1\" /usr/local/bin/legion-cli \
-                  && install -Dm755 \"$2\" /usr/local/bin/legion-daemon \
-                  && install -Dm755 \"$3\" /usr/local/bin/legion-settings \
-                  && install -Dm755 \"$4\" /usr/local/libexec/legion-control-setup \
-                  && mkdir -p /var/lib/legion-control \
-                  && printf '%s\\n' \"$5\" > /var/lib/legion-control/source-tree \
-                  && systemctl try-restart legion-control.service >/dev/null 2>&1 || true";
     let output = Command::new("pkexec")
-        .args(["/bin/sh", "-c", script, "legion-update"])
+        .args(["/bin/sh", "-c", SOURCE_INSTALL_SCRIPT, "legion-update"])
         .arg(&cli)
         .arg(&daemon)
         .arg(&settings)
@@ -1944,14 +1952,145 @@ mod tests {
     #[test]
     fn root_scripts_parse() {
         let deb = package_install_script(InstallKind::Deb).unwrap();
-        for body in [deb, TARBALL_INSTALL_SCRIPT] {
-            let script = format!("{ROOT_STAGE_PRELUDE}\n{body}\n");
+        for script in [
+            staged_package_script(deb),
+            format!("{ROOT_STAGE_PRELUDE}\n{TARBALL_INSTALL_SCRIPT}\n"),
+        ] {
             let ok = Command::new("/bin/sh")
                 .args(["-n", "-c", &script])
                 .status()
                 .unwrap();
             assert!(ok.success(), "script failed to parse:\n{script}");
         }
+    }
+
+    #[test]
+    fn native_install_reports_service_refresh_failures() {
+        let script = format!(
+            r#"set -eu
+package_install() {{
+    if [ "$FAIL" = package ]; then return 44; fi
+    printf 'package installed\n'
+}}
+systemctl() {{
+    printf '%s\n' "$*"
+    if [ "$FAIL" = "$1" ]; then return 45; fi
+}}
+package_install
+{PACKAGE_REFRESH_SCRIPT}
+"#
+        );
+        let run = |fail: &str| {
+            Command::new("/bin/sh")
+                .args(["-c", &script])
+                .env("FAIL", fail)
+                .output()
+                .unwrap()
+        };
+        let package = run("package");
+        assert_eq!(package.status.code(), Some(44));
+        assert!(
+            package.stdout.is_empty(),
+            "refreshed service despite failed install"
+        );
+
+        let reload = run("daemon-reload");
+        assert!(!reload.status.success());
+        assert_eq!(reload.stdout, b"package installed\ndaemon-reload\n");
+        assert!(String::from_utf8_lossy(&reload.stderr).contains("Package installed, but"));
+
+        let restart = run("try-restart");
+        assert!(!restart.status.success());
+        assert!(String::from_utf8_lossy(&restart.stderr).contains("could not restart"));
+        let ok = run("none");
+        assert!(ok.status.success());
+        assert_eq!(
+            ok.stdout,
+            b"package installed\ndaemon-reload\ntry-restart legion-control.service\n"
+        );
+    }
+
+    #[test]
+    fn source_install_reports_copy_and_restart_failures() {
+        let run = |fail: &str| {
+            let base = std::env::temp_dir().join(format!(
+                "legion-source-install-{}-{fail}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&base).unwrap();
+            let body = SOURCE_INSTALL_SCRIPT.replace(
+                "/var/lib/legion-control",
+                &format!("{}/state", base.display()),
+            );
+            let script = format!(
+                r#"install() {{
+    if [ "$2" = "$FAIL" ]; then
+        printf 'copy failed: %s\n' "$2" >&2
+        return 41
+    fi
+}}
+systemctl() {{
+    printf 'restart called\n'
+    if [ "$FAIL" = restart ]; then
+        printf 'restart failed\n' >&2
+        return 42
+    fi
+}}
+{body}
+"#
+            );
+            let output = Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &script,
+                    "legion-update",
+                    "cli",
+                    "daemon",
+                    "gui",
+                    "helper",
+                    "src",
+                ])
+                .env("FAIL", fail)
+                .output()
+                .unwrap();
+            let state_written = base.join("state/source-tree").is_file();
+            fs::remove_dir_all(&base).unwrap();
+            (output, state_written)
+        };
+
+        for failing_binary in ["cli", "daemon", "gui", "helper"] {
+            let (output, state_written) = run(failing_binary);
+            assert_eq!(output.status.code(), Some(41));
+            assert!(!state_written);
+            assert!(output.stdout.is_empty(), "restarted after failed copy");
+        }
+        let (output, state_written) = run("restart");
+        assert_eq!(output.status.code(), Some(42));
+        assert!(state_written);
+        let (output, state_written) = run("none");
+        assert!(output.status.success());
+        assert!(state_written);
+    }
+
+    #[test]
+    fn archive_install_reports_daemon_restart_failure() {
+        let script = format!(
+            r#"set -eu
+stage=fake
+pkg=fake
+mkdir() {{ :; }}
+tar() {{ :; }}
+find() {{ printf 'fake-binary\n'; }}
+install() {{ :; }}
+systemctl() {{ return 42; }}
+{TARBALL_INSTALL_SCRIPT}
+"#
+        );
+        let output = Command::new("/bin/sh")
+            .args(["-c", &script])
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(42));
     }
 
     #[test]
